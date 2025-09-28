@@ -102,8 +102,6 @@ use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
 use core::{fmt, mem};
 use num_traits::ops::mul_add;
 use num_traits::{Float, FloatConst, FromPrimitive, One, Zero};
-use simba::simd::SimdValue;
-use simba::simd::{PrimitiveSimdValue, SimdComplexField};
 use wide::f64x4;
 
 pub use num_traits;
@@ -634,9 +632,9 @@ where
             }
 
             (
-                d_0.as_slice().iter().copied().fold(T::ZERO, Add::add),
-                gamma_0.as_slice().iter().copied().fold(T::ZERO, Add::add),
-                b_0.as_slice().iter().copied().fold(T::ZERO, Add::add),
+                d_0.reduce_add(),
+                gamma_0.reduce_add(),
+                b_0.reduce_add(),
                 data_len,
             )
         };
@@ -734,9 +732,9 @@ where
                 }
 
                 (
-                    d_kp1.as_slice().iter().copied().fold(T::ZERO, Add::add),
-                    gamma_kp1.as_slice().iter().copied().fold(T::ZERO, Add::add),
-                    b_kp1.as_slice().iter().copied().fold(T::ZERO, Add::add),
+                    d_kp1.reduce_add(),
+                    gamma_kp1.reduce_add(),
+                    b_kp1.reduce_add(),
                 )
             };
 

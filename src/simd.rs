@@ -113,11 +113,14 @@ wide_int_numeric_impl!(i16x16, i32x8, i64x4, u16x16, u32x8, u64x4);
 pub trait Simd: SimdNumeric {
     const LANES: usize;
     type Element: Numeric;
+
     fn splat(v: Self::Element) -> Self;
 
     fn as_slice(&self) -> &[Self::Element];
 
     fn as_mut_slice(&mut self) -> &mut [Self::Element];
+
+    fn reduce_add(self) -> Self::Element;
 }
 
 macro_rules! primitive_simd_impl {
@@ -139,6 +142,11 @@ macro_rules! primitive_simd_impl {
             #[inline(always)]
             fn as_mut_slice(&mut self) -> &mut [$t] {
                 unsafe { slice::from_raw_parts_mut(self, 1) }
+            }
+
+            #[inline(always)]
+            fn reduce_add(self) -> Self {
+               self
             }
         }
         )*
@@ -163,9 +171,20 @@ macro_rules! wide_simd_impl {
             fn as_slice(&self) -> &[$elm] {
                 self.as_array_ref()
             }
+
             #[inline(always)]
             fn as_mut_slice(&mut self) -> &mut [$elm] {
                 self.as_array_mut()
+            }
+
+            #[inline(always)]
+            fn reduce_add(self) -> Self::Element {
+                let arr = self .to_array();
+                let mut sum = arr[0];
+                for i in 1..$lanes {
+                    sum += arr[i]
+                }
+                sum
             }
         }
         )*
