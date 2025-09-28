@@ -27,7 +27,7 @@ paste = "1.0.14"
 criterion = { version = "0.7.0", features = ["stable"] }
 
 [[bench]]
-name = "polyfit"
+name = "benches"
 harness = false
 
 [features]
