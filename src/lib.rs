@@ -91,15 +91,15 @@
 pub mod simd;
 pub mod storage;
 
-#[cfg(feature = "alloc")]
 extern crate alloc;
-#[cfg(feature = "alloc")]
 use alloc::vec::Vec;
+use bumpalo::collections::Vec as BVec;
+use bumpalo::Bump;
 use core::fmt::{Debug, Display};
 use core::iter::repeat;
 use core::marker::PhantomData;
 use core::ops::{Add, AddAssign, Div, Mul, MulAssign, Neg, Sub};
-use core::{fmt, mem};
+use core::{fmt, mem, ptr, slice};
 use num_traits::ops::mul_add;
 use num_traits::{Float, FloatConst, FromPrimitive, One, Zero};
 use wide::f64x4;
@@ -107,52 +107,49 @@ use wide::f64x4;
 pub use num_traits;
 use storage::{Storage, StorageProvider};
 
-use crate::simd::{Numeric, Simd, SimdAble, SimdNumeric};
+use crate::simd::{fine_coarse_fold, Numeric, Simd, SimdAble, SimdNumeric};
 
 /// A polynomial.
-#[cfg(feature = "alloc")]
-#[derive(Clone)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Polynomial<T, S: Storage<T> = Vec<T>> {
-    data: S,
-    _type: PhantomData<T>,
+#[cfg_attr(feature = "serde", serde(transparent))]
+pub struct Polynomial<T> {
+    coeffs: Vec<T>,
+    #[cfg_attr(feature = "serde", serde(skip))]
+    ws: Bump,
 }
 
-/// A polynomial.
-#[cfg(not(feature = "alloc"))]
-#[derive(Clone)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-pub struct Polynomial<T, S: Storage<T>> {
-    data: S,
-    _type: PhantomData<T>,
+impl<T: Clone> Clone for Polynomial<T> {
+    fn clone(&self) -> Self {
+        Self {
+            coeffs: self.coeffs.clone(),
+            ws: Bump::new(),
+        }
+    }
 }
 
-impl<T, S> Debug for Polynomial<T, S>
+impl<T> Debug for Polynomial<T>
 where
     T: Debug,
-    S: Storage<T>,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Polynomial")
-            .field("data", &self.data.as_slice())
+            .field("data", &self.coeffs.as_slice())
             .finish()
     }
 }
 
-impl<T, S1, S2> PartialEq<Polynomial<T, S2>> for Polynomial<T, S1>
+impl<T> PartialEq<Polynomial<T>> for Polynomial<T>
 where
-    T: PartialEq + Zero,
-    S1: Storage<T>,
-    S2: Storage<T>,
+    T: SimdAble,
 {
-    fn eq(&self, other: &Polynomial<T, S2>) -> bool {
+    fn eq(&self, other: &Polynomial<T>) -> bool {
         let mut short = self.coeffs();
         let mut long = other.coeffs();
 
         if short.len() > long.len() {
             mem::swap(&mut short, &mut long);
         }
-        let zero = T::zero();
+        let zero = T::ZERO;
         short
             .into_iter()
             .chain(repeat(&zero))
@@ -161,83 +158,39 @@ where
     }
 }
 
-impl<T: SimdAble, S: Storage<T>> Polynomial<T, S> {
-    /// Creates a new `Polynomial` from a storage of coefficients and automatically
-    /// trims all trailing zeroes from the data.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use poly_it::Polynomial;
-    /// let poly = Polynomial::new(vec![1., 2., 3., 0.]);
-    /// assert_eq!("1.00 + 2.00x + 3.00x^2", format!("{:.2}", poly));
-    /// ```
+impl<T: SimdAble> Polynomial<T> {
+    /// Creates a new empty `Polynomial` container.
     #[inline(always)]
-    pub fn new(data: S) -> Self {
-        let mut p = Self {
-            data,
-            _type: PhantomData,
-        };
-        p.trim();
-        p
-    }
-    /// Creates a new `Polynomial` from a storage of coefficients.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use poly_it::Polynomial;
-    /// let poly = Polynomial::new_no_trim(vec![1, 2, 3, 0]);
-    /// assert_eq!("Polynomial { data: [1, 2, 3, 0] }", format!("{:?}", poly));
-    /// ```
-    #[inline(always)]
-    pub fn new_no_trim(data: S) -> Self {
+    pub fn new() -> Self {
         Self {
-            data,
-            _type: PhantomData,
-        }
-    }
-
-    /// Trims all trailing zeros from the polynomial's coefficients.
-    /// # Examples
-    ///
-    /// ```
-    /// use poly_it::Polynomial;
-    /// let mut poly = Polynomial::new(vec![1, 0, -1]) + Polynomial::new(vec![0, 0, 1]);
-    /// poly.trim();
-    /// assert_eq!(poly.coeffs(), &[1]);
-    /// ```
-    #[inline(always)]
-    pub fn trim(&mut self) {
-        while let Some(true) = self.data.as_slice().last().map(|v| *v == T::ZERO) {
-            let _ = self.data.pop();
+            coeffs: Vec::new(),
+            ws: Bump::with_capacity(0),
         }
     }
 }
 
-impl<T, S: Storage<T>> Polynomial<T, S> {
+impl<T> Polynomial<T> {
     /// Get an immutable reference to the polynomial's coefficients.
     #[inline(always)]
     pub fn coeffs(&self) -> &[T] {
-        self.data.as_slice()
+        self.coeffs.as_slice()
     }
 
     /// Get a mutable reference to the polynomial's coefficients.
     #[inline(always)]
     pub fn coeffs_mut(&mut self) -> &mut [T] {
-        self.data.as_mut_slice()
+        self.coeffs.as_mut_slice()
     }
 }
 
-impl<T, S> Display for Polynomial<T, S>
+impl<T> Display for Polynomial<T>
 where
-    T: Display + Zero,
-    S: Storage<T>,
+    T: Display + SimdAble,
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut previous_nonzero_term = false;
-        for (i, ci) in self.data.as_slice().into_iter().enumerate() {
-            if ci.is_zero() {
+        for (i, ci) in self.coeffs.as_slice().into_iter().copied().enumerate() {
+            if ci == T::ZERO {
                 continue;
             }
             if i == 0 {
@@ -255,25 +208,24 @@ where
             previous_nonzero_term = true;
         }
         if !previous_nonzero_term {
-            T::zero().fmt(f)?;
+            T::ZERO.fmt(f)?;
         }
 
         Ok(())
     }
 }
 
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
-    T: Zero + One + Mul<T, Output = T> + Clone,
-    S: Storage<T> + Clone,
+    T: SimdAble,
 {
     /// Computes the derivative in place.
     pub fn deriv_mut(&mut self) {
-        let data = self.data.as_mut_slice();
+        let data = self.coeffs.as_mut_slice();
         let mut i = 1;
-        let mut carry = T::zero();
+        let mut carry = T::ZERO;
         while i < data.len() {
-            carry = carry + T::one();
+            carry = carry + T::ONE;
             // Safety: `i` is larger than 1 and smaller than the amount of coefficients.
             unsafe {
                 *data.get_unchecked_mut(i - 1) = carry.clone() * data.get_unchecked(i).clone();
@@ -281,7 +233,7 @@ where
             i += 1;
         }
 
-        let _ = self.data.pop();
+        let _ = self.coeffs.pop();
     }
 
     /// Computes the derivate.
@@ -293,26 +245,25 @@ where
     }
 }
 
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
-    T: Zero + One + Div<T, Output = T> + Clone,
-    S: Storage<T> + Clone,
+    T: SimdAble,
 {
     /// Computes the antiderivative at $C = 0$ in place.
     pub fn antideriv_mut(&mut self) {
-        if self.data.len() == 0 {
+        if self.coeffs.len() == 0 {
             return;
         }
-        self.data.push(T::zero());
-        let data = self.data.as_mut_slice();
+        self.coeffs.push(T::ZERO);
+        let data = self.coeffs.as_mut_slice();
 
         let mut i = 1;
-        let mut carry = T::zero();
-        let mut c_im1 = T::zero();
+        let mut carry = T::ZERO;
+        let mut c_im1 = T::ZERO;
         // Safety: `self` contains at least one coefficient.
         mem::swap(&mut c_im1, unsafe { data.get_unchecked_mut(0) });
         while i < data.len() {
-            carry = carry + T::one();
+            carry = carry + T::ZERO;
             // Safety: `i` never exceeds the number of coefficients in `self`.
             let c_i_prime = unsafe { data.get_unchecked_mut(i) };
 
@@ -332,195 +283,9 @@ where
     }
 }
 
-impl<S> Polynomial<f64, S>
-where
-    S: Storage<f64> + Clone,
-{
-    /// Adapted from [least_squares_fit](fn@Polynomial::least_squares_fit) to allow for non-uniform fitting weights.
-    /// Generates the polynomial $P(x)$ of highest degree smaller than or equal to degree `deg`
-    /// that uniquely fits a number of points `N` in a least squares sense which minimizes:
-    /// $$\sum_{i=1}^N w_i \left[P(x_i) - y_i\right]^2$$
-    /// when $W = \sum_{i=1}^N w_i$ is positive. If $W$ is negative it will instead maximize the above value.
-    /// No solution exists if $W = 0$.
-    ///
-    /// Returns `None` if not even a constant polynomial fit is possible (i.e. if $\sum_{i=1}^N w_i = 0$).
-    ///
-    /// # Warning
-    ///
-    /// Although this function does not explicitly prohibit integer types from being used, doing so is discouraged as
-    /// the likelyhood of incorrect results are high.
-    ///
-    /// # Examples
-    ///
-    /// ```
-    /// use poly_it::Polynomial;
-    /// // Noisy second degree polynomial data weighted inversly by its deviation
-    /// let xyws: Vec<(f64, f64, f64)> = (0..100).map(|x| {
-    ///     let xf = x as f64;
-    ///     return (xf, 1. + 2. * xf + 3. * xf * xf + xf.sin(), 1.0 - xf.sin().abs())
-    /// }).collect();
-    /// let poly = Polynomial::<f64>::least_squares_fit_weighted(
-    ///     2,
-    ///     xyws.iter().copied()
-    ///     ).unwrap();
-    /// println!("{:.3}", poly);
-    /// ```
-    pub fn least_squares_fit_weighted_f64(
-        mut deg: usize,
-        samples: impl Iterator<Item = (f64, f64, f64)> + Clone,
-    ) -> Option<Self> {
-        let mut xv = f64x4::ZERO;
-        let mut yv = f64x4::ZERO;
-        let mut wv = f64x4::ZERO;
-
-        let (mut d_0, gamma_0, mut b_0, data_len) = {
-            let mut d_0 = f64x4::ZERO;
-            let mut gamma_0 = f64x4::ZERO;
-            let mut b_0 = f64x4::ZERO;
-            let mut data_len = 0;
-            let mut i = 0;
-
-            for (xi, yi, wi) in samples.clone() {
-                unsafe {
-                    *xv.as_array_mut().get_unchecked_mut(i) = xi;
-                    *yv.as_array_mut().get_unchecked_mut(i) = yi;
-                    *wv.as_array_mut().get_unchecked_mut(i) = wi;
-                }
-
-                data_len += 1;
-                i += 1;
-                if i == 4 {
-                    d_0 = f64x4::mul_add(wv, yv, d_0);
-                    gamma_0 += &wv;
-                    b_0 = f64x4::mul_add(wv, xv, b_0);
-                    xv = f64x4::ZERO;
-                    yv = f64x4::ZERO;
-                    wv = f64x4::ZERO;
-                    i = 0;
-                };
-            }
-
-            if i != 0 {
-                d_0 = f64x4::mul_add(wv, yv, d_0);
-                gamma_0 += &wv;
-                b_0 = f64x4::mul_add(wv, xv, b_0);
-                xv = f64x4::ZERO;
-                yv = f64x4::ZERO;
-                wv = f64x4::ZERO;
-            }
-
-            (
-                d_0.to_array().iter().sum::<f64>(),
-                gamma_0.to_array().iter().sum::<f64>(),
-                b_0.to_array().iter().sum::<f64>(),
-                data_len,
-            )
-        };
-
-        if gamma_0.is_zero() {
-            return None;
-        }
-        // Impossible for `data_len` to be zero at this stage.
-        deg = deg.min(data_len - 1);
-
-        b_0 = b_0 / gamma_0.clone();
-        d_0 = d_0 / gamma_0.clone();
-
-        let mut p_data = S::Provider::new().storage_with_capacity(deg + 1);
-
-        if deg == 0 {
-            p_data.push(d_0);
-            return Some(Polynomial::new(p_data));
-        }
-
-        for _ in 0..(deg + 1) {
-            p_data.push(0.0);
-        }
-        let mut p_km1 = p_data.clone();
-        let mut p_km1 = p_km1.as_mut_slice();
-        let mut p_k = p_data.clone();
-        let mut p_k = p_k.as_mut_slice();
-        let p_data_slice = p_data.as_mut_slice();
-        p_data_slice[0] = d_0;
-        // Safety: `p_data` has `deg + 1` elements.
-        *unsafe { p_k.get_unchecked_mut(0) } = 1.0;
-
-        let mut gamma_k = gamma_0;
-        let mut b_k = b_0;
-        let mut minus_c_k = 0.0;
-        let mut kp1 = 1;
-
-        loop {
-            // Overwrite $p_{k-1}$ with $p_{k+1}$
-            for i in 0..kp1 {
-                // Safety: `kp1 <= deg + 1`.
-                let p_km1i = unsafe { p_km1.get_unchecked_mut(i) };
-                *p_km1i = minus_c_k.clone() * p_km1i.clone()
-                    - b_k.clone() * unsafe { p_k.get_unchecked(i) }.clone();
-            }
-
-            for im1 in 0..kp1 {
-                // Safety: `kp1 <= deg`.
-                let p_km1i = unsafe { p_km1.get_unchecked_mut(im1 + 1) };
-                *p_km1i = p_km1i.clone() + unsafe { p_k.get_unchecked(im1) }.clone();
-            }
-
-            let (mut d_kp1, gamma_kp1, mut b_kp1) =
-                samples
-                    .clone()
-                    .fold((0.0, 0.0, 0.0), |mut acc, (xi, yi, wi)| {
-                        // Safety: `kp1 <= deg`.
-                        let px = eval_slice_horner(
-                            unsafe { p_km1.get_unchecked(0..(kp1 + 1)) },
-                            xi.clone(),
-                        );
-                        let wipx = wi * px.clone();
-                        acc.0 = acc.0 + yi * wipx.clone();
-
-                        let wipxpx = wipx * px;
-                        acc.1 = acc.1 + wipxpx.clone();
-                        acc.2 = acc.2 + xi * wipxpx;
-
-                        acc
-                    });
-
-            if gamma_kp1.is_zero() {
-                break;
-            }
-
-            d_kp1 = d_kp1 / gamma_kp1.clone();
-
-            for i in 0..(kp1 + 1) {
-                // Safety: `kp1 <= deg`.
-                let pi = unsafe { p_data_slice.get_unchecked_mut(i) };
-                *pi = pi.clone() + d_kp1.clone() * unsafe { p_km1.get_unchecked(i) }.clone();
-            }
-
-            if kp1 == deg {
-                break;
-            }
-
-            // Delay the remaining work left for $b_{k+1}$ until it is certain to be needed.
-            b_kp1 = b_kp1 / gamma_kp1.clone();
-
-            kp1 += 1;
-            b_k = b_kp1;
-            minus_c_k = -(gamma_kp1.clone() / gamma_k);
-            gamma_k = gamma_kp1;
-
-            // Reorient the offsets
-            mem::swap(&mut p_k, &mut p_km1);
-        }
-        let mut p = Polynomial::new(p_data);
-        p.trim();
-        Some(p)
-    }
-}
-
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
     T: SimdAble + Neg<Output = T>,
-    S: Storage<T> + Clone,
 {
     /// Generates a polynomial $P(x)$ of highest degree smaller than of equal to degree `deg` that fits a number of points `N`
     /// in a least squares sense which minimizes:
@@ -553,10 +318,11 @@ where
     /// ```
     #[inline(always)]
     pub fn least_squares_fit(
+        &mut self,
         deg: usize,
         samples: impl Iterator<Item = (T, T)> + Clone,
     ) -> Option<Self> {
-        Self::least_squares_fit_weighted(deg, samples.map(|(x, y)| (x, y, T::ONE)))
+        self.least_squares_fit_weighted(deg, samples.map(|(x, y)| (x, y, T::ONE)))
     }
 
     /// Adapted from [least_squares_fit](fn@Polynomial::least_squares_fit) to allow for non-uniform fitting weights.
@@ -589,9 +355,10 @@ where
     /// println!("{:.3}", poly);
     /// ```
     pub fn least_squares_fit_weighted(
+        &mut self,
         mut deg: usize,
         samples: impl Iterator<Item = (T, T, T)> + Clone,
-    ) -> Option<Self> {
+    ) {
         let (mut d_0, gamma_0, mut b_0, data_len) = {
             let mut xv = T::SimdT::ZERO;
             let mut yv = T::SimdT::ZERO;
@@ -639,8 +406,31 @@ where
             )
         };
 
+        let (mut d_0, gamma_0, mut b_0, data_len) = fine_coarse_fold(
+            samples.clone(),
+            T::SimdT::LANES,
+            (T::SimdT::ZERO, T::SimdT::ZERO, T::SimdT::ZERO),
+            |i, (xv, yv, wv), (x, y, w)| unsafe {
+                *xv.as_mut_slice().get_unchecked_mut(i) = x;
+                *yv.as_mut_slice().get_unchecked_mut(i) = y;
+                *wv.as_mut_slice().get_unchecked_mut(i) = w;
+            },
+            (T::SimdT::ZERO, T::SimdT::ZERO, T::SimdT::ZERO, 0),
+            |chunk_len, (d_0, gamma_0, b_0, data_len), (xv, yv, wv)| {
+                *d_0 = T::SimdT::mul_add(wv, yv, d_0);
+                *gamma_0 = *gamma_0 + wv;
+                *b_0 = T::SimdT::mul_add(wv, xv, b_0);
+                xv = T::SimdT::ZERO;
+                yv = T::SimdT::ZERO;
+                wv = T::SimdT::ZERO;
+
+                data_len += chunk_len;
+            },
+        );
+
+        self.coeffs.clear();
         if gamma_0 == T::ZERO {
-            return None;
+            return;
         }
         // Impossible for `data_len` to be zero at this stage.
         deg = deg.min(data_len - 1);
@@ -648,21 +438,30 @@ where
         b_0 = b_0 / gamma_0.clone();
         d_0 = d_0 / gamma_0.clone();
 
-        let mut p_data = S::Provider::new().storage_with_capacity(deg + 1);
+        // let mut p_data = S::Provider::new().storage_with_capacity(deg + 1);
+        // let mut p_data = Box::new_in([], &self.ws);
 
         if deg == 0 {
-            p_data.push(d_0);
-            return Some(Polynomial::new(p_data));
+            self.coeffs.push(d_0);
+            return;
         }
 
         for _ in 0..(deg + 1) {
-            p_data.push(T::ZERO);
+            self.coeffs.push(T::ZERO);
         }
-        let mut p_km1 = p_data.clone();
-        let mut p_km1 = p_km1.as_mut_slice();
-        let mut p_k = p_data.clone();
-        let mut p_k = p_k.as_mut_slice();
-        let p_data_slice = p_data.as_mut_slice();
+        let mut p_km1 = BVec::with_capacity_in(deg + 1, &self.ws);
+        unsafe {
+            slice::from_raw_parts_mut(p_km1.as_mut_ptr(), deg + 1).copy_from_slice(&self.coeffs);
+            p_km1.set_len(deg + 1);
+        }
+
+        let mut p_k = BVec::with_capacity_in(deg + 1, &self.ws);
+        unsafe {
+            slice::from_raw_parts_mut(p_k.as_mut_ptr(), deg + 1).copy_from_slice(&self.coeffs);
+            p_k.set_len(deg + 1);
+        }
+
+        let p_data_slice = self.coeffs.as_mut_slice();
         p_data_slice[0] = d_0;
         // Safety: `p_data` has `deg + 1` elements.
         *unsafe { p_k.get_unchecked_mut(0) } = T::ONE;
@@ -765,16 +564,12 @@ where
             // Reorient the offsets
             mem::swap(&mut p_k, &mut p_km1);
         }
-        let mut p = Polynomial::new(p_data);
-        p.trim();
-        Some(p)
     }
 }
 
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
     T: SimdAble + Neg<Output = T>,
-    S: Storage<T> + Clone,
 {
     /// Creates the [Lagrange polynomial] that fits a number of points.
     ///
@@ -800,11 +595,53 @@ where
     /// ```
     pub fn lagrange(samples: impl Iterator<Item = (T, T)> + Clone) -> Option<Self> {
         let mut provider = S::Provider::new();
+        let mut samples_x = provider.new_storage();
+        let mut samples_y = provider.new_storage();
+        for (x, y) in samples {
+            samples_x.push(x);
+            samples_y.push(y);
+        }
+
         let mut res = Polynomial::new(provider.new_storage());
+
+        if samples_x.len() == 0 {
+            return None;
+        }
+
+        let mut full = Polynomial::new(provider.new_storage());
+        full.coeffs
+            .push(-unsafe { *samples_x.as_slice().get_unchecked(0) });
+
+        for x in samples_x.as_slice()[1..].into_iter().copied() {
+            full *= [-x, T::ONE].as_slice()
+        }
+
+        let mut i = 0;
+        while i + T::SimdT::LANES <= samples_x.len() {
+            let mut xv = T::SimdT::ZERO;
+            let mut yv = T::SimdT::ZERO;
+            let mut vi = [0usize; T::SimdT::LANES];
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    samples_x.as_slice().as_ptr(),
+                    xv.as_mut_slice().as_mut_ptr(),
+                    T::SimdT::LANES,
+                );
+
+                ptr::copy_nonoverlapping(
+                    samples_y.as_slice().as_ptr(),
+                    yv.as_mut_slice().as_mut_ptr(),
+                    T::SimdT::LANES,
+                );
+            }
+
+            i += T::SimdT::LANES;
+        }
+
         let mut li = Polynomial::new(provider.new_storage());
         for (i, (x, y)) in samples.clone().enumerate() {
-            li.data.clear();
-            li.data.push(T::ONE);
+            li.coeffs.clear();
+            li.coeffs.push(T::ONE);
             let mut denom = T::ONE;
             for (j, (x2, _)) in samples.clone().enumerate() {
                 if i != j {
@@ -825,11 +662,9 @@ where
     }
 }
 
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
     T: SimdAble + FloatConst + Float + Neg<Output = T> + FromPrimitive,
-    S: Storage<T>,
-    S::Provider: StorageProvider<(T, T)> + StorageProvider<T>,
 {
     /// [Chebyshev approximation] fits a function $f(x)$ over to a polynomial by taking $n-1$
     /// samples of $f$ on some interval $[a, b]$.
@@ -888,10 +723,9 @@ fn eval_slice_horner<ST: Simd>(slice: &[ST::Element], x: ST) -> ST {
     result
 }
 
-impl<T, S> Polynomial<T, S>
+impl<T> Polynomial<T>
 where
     T: Simd<Element = T>,
-    S: Storage<T>,
 {
     /// Evaluates the polynomial at a point.
     ///
@@ -906,48 +740,49 @@ where
     /// ```
     #[inline(always)]
     pub fn eval(&self, x: T) -> T {
-        eval_slice_horner(self.data.as_slice(), x)
+        eval_slice_horner(self.coeffs.as_slice(), x)
     }
 }
 
-impl<T, S> Neg for Polynomial<T, S>
+impl<T> Neg for Polynomial<T>
 where
-    T: Neg<Output = T> + Clone,
-    S: Storage<T>,
+    T: SimdAble,
+    T::SimdT: Neg,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
 
     #[inline]
     fn neg(mut self) -> Self::Output {
-        self.data
-            .as_mut_slice()
-            .into_iter()
-            .for_each(|c| *c = -c.clone());
+        let mut xv = T::SimdT::ONE;
+        for c in self.coeffs.as_mut_slice().chunks_mut(T::SimdT::LANES.get()) {
+            unsafe { ptr::copy_nonoverlapping(c, xv, c.len()) };
+            xv -= xv;
+            unsafe { ptr::copy_nonoverlapping(xv, c, c.len()) };
+        }
         self
     }
 }
 
-impl<'a, T, S> Neg for &'a Polynomial<T, S>
-where
-    T: Neg<Output = T> + Zero + Clone,
-    S: Storage<T>,
-{
-    type Output = Polynomial<T, S>;
+// impl<'a, T, S> Neg for &'a Polynomial<T, S>
+// where
+//     T: Neg<Output = T> + Zero + Clone,
+//     S: Storage<T>,
+// {
+//     type Output = Polynomial<T, S>;
 
-    #[inline]
-    fn neg(self) -> Self::Output {
-        -self.clone()
-    }
-}
+//     #[inline]
+//     fn neg(self) -> Self::Output {
+//         -self.clone()
+//     }
+// }
 
 macro_rules! forward_ref_slice_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<'a, T, S> $imp<&'a [T]> for &'a Polynomial<T, S>
+        impl<'a, T> $imp<&'a [T]> for &'a Polynomial<T>
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
             fn $method(self, other: &[T]) -> Self::Output {
@@ -959,15 +794,14 @@ macro_rules! forward_ref_slice_binop {
 
 macro_rules! forward_slice_ref_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<'a, T, S> $imp<&'a Polynomial<T, S>> for &'a [T]
+        impl<'a, T> $imp<&'a Polynomial<T>> for &'a [T]
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
-            fn $method(self, other: &'a Polynomial<T, S>) -> Self::Output {
+            fn $method(self, other: &'a Polynomial<T>) -> Self::Output {
                 $imp::$method(self, other.clone())
             }
         }
@@ -976,15 +810,14 @@ macro_rules! forward_slice_ref_binop {
 
 macro_rules! forward_val_val_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<T, S> $imp<Polynomial<T, S>> for Polynomial<T, S>
+        impl<T> $imp<Polynomial<T>> for Polynomial<T>
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
-            fn $method(self, other: Polynomial<T, S>) -> Self::Output {
+            fn $method(self, other: Polynomial<T>) -> Self::Output {
                 if self.data.capacity() >= other.data.capacity() {
                     $imp::$method(self, other.data.as_slice())
                 } else {
@@ -997,15 +830,14 @@ macro_rules! forward_val_val_binop {
 
 macro_rules! forward_ref_val_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<'a, T, S> $imp<Polynomial<T, S>> for &'a Polynomial<T, S>
+        impl<'a, T> $imp<Polynomial<T>> for &'a Polynomial<T>
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
-            fn $method(self, other: Polynomial<T, S>) -> Self::Output {
+            fn $method(self, other: Polynomial<T>) -> Self::Output {
                 $imp::$method(self.data.as_slice(), other)
             }
         }
@@ -1014,15 +846,14 @@ macro_rules! forward_ref_val_binop {
 
 macro_rules! forward_val_ref_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<'a, T, S> $imp<&'a Polynomial<T, S>> for Polynomial<T, S>
+        impl<'a, T> $imp<&'a Polynomial<T>> for Polynomial<T>
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
-            fn $method(self, other: &'a Polynomial<T, S>) -> Self::Output {
+            fn $method(self, other: &'a Polynomial<T>) -> Self::Output {
                 $imp::$method(self, other.data.as_slice())
             }
         }
@@ -1031,15 +862,14 @@ macro_rules! forward_val_ref_binop {
 
 macro_rules! forward_ref_ref_binop {
     (impl $imp:ident, $method:ident) => {
-        impl<'a, 'b, T, S> $imp<&'b Polynomial<T, S>> for &'a Polynomial<T, S>
+        impl<'a, 'b, T> $imp<&'b Polynomial<T>> for &'a Polynomial<T>
         where
             T: SimdAble,
-            S: Storage<T>,
         {
-            type Output = Polynomial<T, S>;
+            type Output = Polynomial<T>;
 
             #[inline(always)]
-            fn $method(self, other: &'b Polynomial<T, S>) -> Self::Output {
+            fn $method(self, other: &'b Polynomial<T>) -> Self::Output {
                 if self.data.len() >= other.data.len() {
                     $imp::$method(self, other.data.as_slice())
                 } else {
@@ -1065,15 +895,14 @@ forward_iter_all_binop!(impl Add, add);
 forward_iter_all_binop!(impl Sub, sub);
 forward_iter_all_binop!(impl Mul, mul);
 
-impl<T, S> Add<&[T]> for Polynomial<T, S>
+impl<T, S> Add<&[T]> for Polynomial<T>
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
 
     fn add(mut self, other: &[T]) -> Self::Output {
-        let p_data = &mut self.data;
+        let p_data = &mut self.coeffs;
         for (pi, si) in p_data
             .as_mut_slice()
             .into_iter()
@@ -1095,27 +924,25 @@ where
     }
 }
 
-impl<T, S> Add<Polynomial<T, S>> for &[T]
+impl<T> Add<Polynomial<T>> for &[T]
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
     #[inline(always)]
-    fn add(self, other: Polynomial<T, S>) -> Self::Output {
+    fn add(self, other: Polynomial<T>) -> Self::Output {
         other + self
     }
 }
 
-impl<T, S> Sub<&[T]> for Polynomial<T, S>
+impl<T> Sub<&[T]> for Polynomial<T>
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
 
     fn sub(mut self, other: &[T]) -> Self::Output {
-        let p_data = &mut self.data;
+        let p_data = &mut self.coeffs;
         for (pi, si) in p_data
             .as_mut_slice()
             .into_iter()
@@ -1137,15 +964,14 @@ where
     }
 }
 
-impl<T, S> Sub<Polynomial<T, S>> for &[T]
+impl<T> Sub<Polynomial<T>> for &[T]
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
 
-    fn sub(self, mut other: Polynomial<T, S>) -> Self::Output {
-        let p_data = &mut other.data;
+    fn sub(self, mut other: Polynomial<T>) -> Self::Output {
+        let p_data = &mut other.coeffs;
         for (pi, si) in p_data
             .as_mut_slice()
             .into_iter()
@@ -1172,25 +998,35 @@ where
     }
 }
 
-impl<T, S> Mul<&[T]> for Polynomial<T, S>
+impl<T> Mul<&[T]> for Polynomial<T>
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
 
+    #[inline(always)]
     fn mul(mut self, other: &[T]) -> Self::Output {
-        let data_slice = self.data.as_mut_slice();
+        self *= other;
+        self
+    }
+}
+
+impl<T> MulAssign<&[T]> for Polynomial<T>
+where
+    T: SimdAble,
+{
+    fn mul_assign(&mut self, other: &[T]) {
+        let data_slice = self.coeffs.as_mut_slice();
         let mut ai = match data_slice.last() {
             Some(v) => v.clone(),
-            None => return self,
+            None => return,
         };
         let last_index = data_slice.len() - 1;
         let b0 = match other.get(0) {
             Some(v) => v.clone(),
             None => {
-                self.data.clear();
-                return self;
+                self.coeffs.clear();
+                return;
             }
         };
 
@@ -1202,9 +1038,9 @@ where
         other
             .into_iter()
             .cloned()
-            .for_each(|bj| self.data.push(ai.clone() * bj));
+            .for_each(|bj| self.coeffs.push(ai.clone() * bj));
 
-        let data_slice = self.data.as_mut_slice();
+        let data_slice = self.coeffs.as_mut_slice();
         for i in (0..last_index).rev() {
             // Safety: `last_index` is strictly smaller than the number of coefficients in `self`.
             unsafe {
@@ -1218,28 +1054,25 @@ where
             }
         }
         self.trim();
-        self
     }
 }
 
-impl<T, S> Mul<Polynomial<T, S>> for &[T]
+impl<T> Mul<Polynomial<T>> for &[T]
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = Polynomial<T, S>;
+    type Output = Polynomial<T>;
     #[inline]
-    fn mul(self, other: Polynomial<T, S>) -> Self::Output {
+    fn mul(self, other: Polynomial<T>) -> Self::Output {
         other * self
     }
 }
 
-impl<T, S> Div<&[T]> for Polynomial<T, S>
+impl<T> Div<&[T]> for Polynomial<T>
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = (Polynomial<T, S>, Polynomial<T, S>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     fn div(mut self, other: &[T]) -> Self::Output {
         self.trim();
@@ -1274,7 +1107,7 @@ where
             {
                 *r = r.clone() - val.clone() * d.clone()
             }
-            ret.data.push(val);
+            ret.coeffs.push(val);
         }
         ret.coeffs_mut().reverse();
 
@@ -1285,15 +1118,14 @@ where
     }
 }
 
-impl<T, S> Div<Polynomial<T, S>> for &[T]
+impl<T> Div<Polynomial<T>> for &[T]
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = (Polynomial<T, S>, Polynomial<T, S>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline]
-    fn div(self, other: Polynomial<T, S>) -> Self::Output {
+    fn div(self, other: Polynomial<T>) -> Self::Output {
         let mut owned_data = S::Provider::new().storage_with_capacity(self.len());
         for elem in self {
             owned_data.push(elem.clone());
@@ -1303,68 +1135,59 @@ where
     }
 }
 
-impl<T, S1, S2> Div<Polynomial<T, S2>> for Polynomial<T, S1>
+impl<T> Div<Polynomial<T>> for Polynomial<T>
 where
     T: SimdAble,
-    S1: Storage<T>,
-    S2: Storage<T>,
 {
-    type Output = (Polynomial<T, S1>, Polynomial<T, S1>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
-    fn div(self, other: Polynomial<T, S2>) -> Self::Output {
+    fn div(self, other: Polynomial<T>) -> Self::Output {
         self / other.coeffs()
     }
 }
 
-impl<T, S1, S2> Div<Polynomial<T, S2>> for &Polynomial<T, S1>
+impl<T> Div<Polynomial<T>> for &Polynomial<T>
 where
     T: SimdAble,
-    S1: Storage<T>,
-    S2: Storage<T>,
 {
-    type Output = (Polynomial<T, S2>, Polynomial<T, S2>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
-    fn div(self, other: Polynomial<T, S2>) -> Self::Output {
+    fn div(self, other: Polynomial<T>) -> Self::Output {
         self.coeffs() / other
     }
 }
 
-impl<T, S1, S2> Div<&Polynomial<T, S2>> for Polynomial<T, S1>
+impl<T> Div<&Polynomial<T>> for Polynomial<T>
 where
     T: SimdAble,
-    S1: Storage<T>,
-    S2: Storage<T>,
 {
-    type Output = (Polynomial<T, S1>, Polynomial<T, S1>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
-    fn div(self, other: &Polynomial<T, S2>) -> Self::Output {
+    fn div(self, other: &Polynomial<T>) -> Self::Output {
         self / other.coeffs()
     }
 }
 
-impl<T, S1, S2> Div<&Polynomial<T, S2>> for &Polynomial<T, S1>
+impl<T> Div<&Polynomial<T>> for &Polynomial<T>
 where
     T: SimdAble,
-    S1: Storage<T>,
-    S2: Storage<T>,
 {
-    type Output = (Polynomial<T, S1>, Polynomial<T, S1>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
-    fn div(self, other: &Polynomial<T, S2>) -> Self::Output {
+    fn div(self, other: &Polynomial<T>) -> Self::Output {
         self.clone() / other.coeffs()
     }
 }
 
-impl<T, S> Div<&[T]> for &Polynomial<T, S>
+impl<T> Div<&[T]> for &Polynomial<T>
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = (Polynomial<T, S>, Polynomial<T, S>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
     fn div(self, other: &[T]) -> Self::Output {
@@ -1372,15 +1195,14 @@ where
     }
 }
 
-impl<T, S> Div<&Polynomial<T, S>> for &[T]
+impl<T> Div<&Polynomial<T>> for &[T]
 where
     T: SimdAble,
-    S: Storage<T>,
 {
-    type Output = (Polynomial<T, S>, Polynomial<T, S>);
+    type Output = (Polynomial<T>, Polynomial<T>);
 
     #[inline(always)]
-    fn div(self, other: &Polynomial<T, S>) -> Self::Output {
+    fn div(self, other: &Polynomial<T>) -> Self::Output {
         self / other.clone()
     }
 }

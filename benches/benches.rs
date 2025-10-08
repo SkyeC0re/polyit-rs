@@ -36,7 +36,7 @@ fn bench_lagrange(c: &mut BenchmarkGroup<WallTime>) {
 
     c.bench_function("lagrange", |b| {
         b.iter(|| {
-            for i in 0..100 {
+            for _ in 0..100 {
                 Polynomial::<f64, ArrayVec<f64, 21>>::lagrange(arr.iter().copied());
             }
         });
